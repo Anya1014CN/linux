@@ -56,10 +56,20 @@ static int bot_enqueue_cmd_cbw(struct f_uas *fu)
 	return ret;
 }
 
+static bool bot_is_mode_select(const struct usbg_cmd *cmd)
+{
+	return cmd->cmd_buf[0] == MODE_SELECT || cmd->cmd_buf[0] == MODE_SELECT_10;
+}
+
 static void bot_status_complete(struct usb_ep *ep, struct usb_request *req)
 {
 	struct usbg_cmd *cmd = req->context;
 	struct f_uas *fu = cmd->fu;
+
+	if (bot_is_mode_select(cmd))
+		pr_info_ratelimited("BOT MODE SELECT: CSW %u, residue %u, USB status %d\n",
+				    fu->bot_status.csw.Status,
+				    le32_to_cpu(fu->bot_status.csw.Residue), req->status);
 
 	transport_generic_free_cmd(&cmd->se_cmd, 0);
 	if (req->status < 0) {
@@ -124,6 +134,16 @@ static void bot_send_bad_status(struct usbg_cmd *cmd)
 	fu->bot_status.csw.Residue = cpu_to_le32(cmd->data_len);
 
 	/*
+	 * The backend can reject a command after receiving its parameter data.
+	 * Drain only bytes that are still outstanding on the USB OUT endpoint.
+	 * A short OUT transfer already ended the data phase.
+	 */
+	if (cmd->bot_out_status == -EREMOTEIO)
+		cmd->data_len = 0;
+	else
+		cmd->data_len -= cmd->bot_out_received;
+
+	/*
 	 * Error transfers use linear buffers. Normal data requests can still
 	 * contain scatterlists owned by completed target commands.
 	 */
@@ -161,7 +181,8 @@ static int bot_send_status(struct usbg_cmd *cmd, bool moved_data)
 		if (ret)
 			pr_err("%s(%d) ERR: %d\n", __func__, __LINE__, ret);
 	} else {
-		cmd->csw_code = US_BULK_STAT_FAIL;
+		cmd->csw_code = cmd->bot_out_status == -EREMOTEIO ?
+			US_BULK_STAT_PHASE : US_BULK_STAT_FAIL;
 		bot_send_bad_status(cmd);
 	}
 	return 0;
@@ -233,48 +254,62 @@ static int bot_send_read_response(struct usbg_cmd *cmd)
 static void usbg_data_write_cmpl(struct usb_ep *, struct usb_request *);
 static int usbg_prepare_w_request(struct usbg_cmd *, struct usb_request *);
 
+static void bot_write_complete(struct usb_ep *ep, struct usb_request *req)
+{
+	struct usbg_cmd *cmd = req->context;
+	struct se_cmd *se_cmd = &cmd->se_cmd;
+
+	cmd->bot_out_received = min_t(u32, req->actual, cmd->data_len);
+	cmd->bot_out_status = req->status;
+	if (!cmd->bot_out_status && req->actual != req->length)
+		cmd->bot_out_status = -EREMOTEIO;
+
+	if (bot_is_mode_select(cmd))
+		pr_info_ratelimited("BOT MODE SELECT: OUT %u/%u bytes, USB status %d\n",
+				    req->actual, req->length, cmd->bot_out_status);
+
+	if (!cmd->bot_out_status && !req->num_sgs)
+		sg_copy_from_buffer(se_cmd->t_data_sg, se_cmd->t_data_nents,
+				    cmd->data_buf, se_cmd->data_length);
+
+	complete(&cmd->write_complete);
+}
+
 static int bot_send_write_request(struct usbg_cmd *cmd)
 {
 	struct f_uas *fu = cmd->fu;
 	struct se_cmd *se_cmd = &cmd->se_cmd;
-	struct usb_gadget *gadget = fuas_to_gadget(fu);
+	struct usb_request *req = fu->bot_req_out;
 	int ret;
-
-	init_completion(&cmd->write_complete);
-	cmd->fu = fu;
 
 	if (!cmd->data_len) {
 		cmd->csw_code = US_BULK_STAT_PHASE;
 		return -EINVAL;
 	}
 
-	if (!gadget->sg_supported) {
-		cmd->data_buf = kmalloc(se_cmd->data_length, GFP_KERNEL);
-		if (!cmd->data_buf)
-			return -ENOMEM;
-
-		fu->bot_req_out->buf = cmd->data_buf;
-	} else {
-		fu->bot_req_out->buf = NULL;
-		fu->bot_req_out->num_sgs = se_cmd->t_data_nents;
-		fu->bot_req_out->sg = se_cmd->t_data_sg;
-	}
-
-	fu->bot_req_out->complete = usbg_data_write_cmpl;
-	fu->bot_req_out->length = se_cmd->data_length;
-	fu->bot_req_out->context = cmd;
-
-	ret = usbg_prepare_w_request(cmd, fu->bot_req_out);
+	init_completion(&cmd->write_complete);
+	ret = usbg_prepare_w_request(cmd, req);
 	if (ret)
-		goto cleanup;
-	ret = usb_ep_queue(fu->ep_out, fu->bot_req_out, GFP_KERNEL);
+		return ret;
+
+	req->complete = bot_write_complete;
+	if (bot_is_mode_select(cmd))
+		pr_info_ratelimited("BOT MODE SELECT: waiting for %u OUT bytes\n",
+				    req->length);
+
+	ret = usb_ep_queue(fu->ep_out, req, GFP_KERNEL);
 	if (ret)
-		pr_err("%s(%d)\n", __func__, __LINE__);
+		return ret;
 
 	wait_for_completion(&cmd->write_complete);
-	target_execute_cmd(se_cmd);
-cleanup:
-	return ret;
+	if (cmd->bot_out_status == -EREMOTEIO)
+		transport_generic_request_failure(se_cmd, TCM_INCORRECT_AMOUNT_OF_DATA);
+	else if (cmd->bot_out_status < 0)
+		transport_generic_free_cmd(se_cmd, 0);
+	else
+		target_execute_cmd(se_cmd);
+
+	return 0;
 }
 
 static int bot_submit_command(struct f_uas *, void *, unsigned int);

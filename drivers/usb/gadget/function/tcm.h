@@ -84,6 +84,8 @@ struct usbg_cmd {
 
 	/* BOT only */
 	__le32 bot_tag;
+	u32 bot_out_received;
+	int bot_out_status;
 	unsigned int csw_code;
 	unsigned is_read:1;
 
