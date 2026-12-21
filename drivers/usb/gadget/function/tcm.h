@@ -130,6 +130,8 @@ struct f_uas {
 	struct bot_status	bot_status;
 	struct usb_request	*bot_req_in;
 	struct usb_request	*bot_req_out;
+	struct usb_request	*bot_err_in;
+	struct usb_request	*bot_err_out;
 };
 
 #endif /* __TARGET_USB_GADGET_H__ */

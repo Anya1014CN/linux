@@ -75,72 +75,64 @@ static void bot_enqueue_sense_code(struct f_uas *fu, struct usbg_cmd *cmd)
 {
 	struct bulk_cs_wrap *csw = &fu->bot_status.csw;
 	int ret;
-	unsigned int csw_stat;
 
-	csw_stat = cmd->csw_code;
 	csw->Tag = cmd->bot_tag;
-	csw->Status = csw_stat;
+	csw->Status = cmd->csw_code;
 	fu->bot_status.req->context = cmd;
 	ret = usb_ep_queue(fu->ep_in, fu->bot_status.req, GFP_ATOMIC);
-	if (ret)
+	if (ret) {
 		pr_err("%s(%d) ERR: %d\n", __func__, __LINE__, ret);
+		transport_generic_free_cmd(&cmd->se_cmd, 0);
+	}
+}
+
+static void bot_queue_error_data(struct usb_ep *ep, struct usb_request *req,
+				 struct usbg_cmd *cmd)
+{
+	int ret;
+
+	req->length = min_t(unsigned int, cmd->data_len, ep->maxpacket);
+	cmd->data_len -= req->length;
+	req->context = cmd;
+	ret = usb_ep_queue(ep, req, GFP_ATOMIC);
+	if (ret) {
+		pr_err("%s(%d) ERR: %d\n", __func__, __LINE__, ret);
+		transport_generic_free_cmd(&cmd->se_cmd, 0);
+	}
 }
 
 static void bot_err_compl(struct usb_ep *ep, struct usb_request *req)
 {
 	struct usbg_cmd *cmd = req->context;
-	struct f_uas *fu = cmd->fu;
 
-	if (req->status < 0)
+	if (req->status < 0) {
 		pr_err("ERR %s(%d)\n", __func__, __LINE__);
-
-	if (cmd->data_len) {
-		if (cmd->data_len > ep->maxpacket) {
-			req->length = ep->maxpacket;
-			cmd->data_len -= ep->maxpacket;
-		} else {
-			req->length = cmd->data_len;
-			cmd->data_len = 0;
-		}
-
-		usb_ep_queue(ep, req, GFP_ATOMIC);
+		transport_generic_free_cmd(&cmd->se_cmd, 0);
 		return;
 	}
-	bot_enqueue_sense_code(fu, cmd);
+
+	if (cmd->data_len)
+		bot_queue_error_data(ep, req, cmd);
+	else
+		bot_enqueue_sense_code(cmd->fu, cmd);
 }
 
 static void bot_send_bad_status(struct usbg_cmd *cmd)
 {
 	struct f_uas *fu = cmd->fu;
-	struct bulk_cs_wrap *csw = &fu->bot_status.csw;
-	struct usb_request *req;
-	struct usb_ep *ep;
 
-	csw->Residue = cpu_to_le32(cmd->data_len);
+	fu->bot_status.csw.Residue = cpu_to_le32(cmd->data_len);
 
-	if (cmd->data_len) {
-		if (cmd->is_read) {
-			ep = fu->ep_in;
-			req = fu->bot_req_in;
-		} else {
-			ep = fu->ep_out;
-			req = fu->bot_req_out;
-		}
-
-		if (cmd->data_len > fu->ep_in->maxpacket) {
-			req->length = ep->maxpacket;
-			cmd->data_len -= ep->maxpacket;
-		} else {
-			req->length = cmd->data_len;
-			cmd->data_len = 0;
-		}
-		req->complete = bot_err_compl;
-		req->context = cmd;
-		req->buf = fu->cmd.buf;
-		usb_ep_queue(ep, req, GFP_KERNEL);
-	} else {
+	/*
+	 * Error transfers use linear buffers. Normal data requests can still
+	 * contain scatterlists owned by completed target commands.
+	 */
+	if (!cmd->data_len)
 		bot_enqueue_sense_code(fu, cmd);
-	}
+	else if (cmd->is_read)
+		bot_queue_error_data(fu->ep_in, fu->bot_err_in, cmd);
+	else
+		bot_queue_error_data(fu->ep_out, fu->bot_err_out, cmd);
 }
 
 static int bot_send_status(struct usbg_cmd *cmd, bool moved_data)
@@ -302,6 +294,30 @@ static void bot_cmd_complete(struct usb_ep *ep, struct usb_request *req)
 		pr_err("%s(%d): %d\n", __func__, __LINE__, ret);
 }
 
+static struct usb_request *bot_alloc_error_req(struct usb_ep *ep)
+{
+	struct usb_request *req;
+
+	req = usb_ep_alloc_request(ep, GFP_KERNEL);
+	if (!req)
+		return NULL;
+
+	req->buf = kzalloc(ep->maxpacket, GFP_KERNEL);
+	if (!req->buf) {
+		usb_ep_free_request(ep, req);
+		return NULL;
+	}
+
+	req->complete = bot_err_compl;
+	return req;
+}
+
+static void bot_free_error_req(struct usb_ep *ep, struct usb_request *req)
+{
+	kfree(req->buf);
+	usb_ep_free_request(ep, req);
+}
+
 static int bot_prepare_reqs(struct f_uas *fu)
 {
 	int ret;
@@ -336,11 +352,25 @@ static int bot_prepare_reqs(struct f_uas *fu)
 	fu->cmd.req->length = fu->ep_out->maxpacket;
 	fu->cmd.req->context = fu;
 
+	fu->bot_err_in = bot_alloc_error_req(fu->ep_in);
+	if (!fu->bot_err_in)
+		goto err_in_buf;
+
+	fu->bot_err_out = bot_alloc_error_req(fu->ep_out);
+	if (!fu->bot_err_out)
+		goto err_out_buf;
+
 	ret = bot_enqueue_cmd_cbw(fu);
 	if (ret)
 		goto err_queue;
 	return 0;
 err_queue:
+	bot_free_error_req(fu->ep_out, fu->bot_err_out);
+	fu->bot_err_out = NULL;
+err_out_buf:
+	bot_free_error_req(fu->ep_in, fu->bot_err_in);
+	fu->bot_err_in = NULL;
+err_in_buf:
 	kfree(fu->cmd.buf);
 	fu->cmd.buf = NULL;
 err_buf:
@@ -374,11 +404,15 @@ static void bot_cleanup_old_alt(struct f_uas *fu)
 	usb_ep_free_request(fu->ep_out, fu->bot_req_out);
 	usb_ep_free_request(fu->ep_out, fu->cmd.req);
 	usb_ep_free_request(fu->ep_in, fu->bot_status.req);
+	bot_free_error_req(fu->ep_in, fu->bot_err_in);
+	bot_free_error_req(fu->ep_out, fu->bot_err_out);
 
 	kfree(fu->cmd.buf);
 
 	fu->bot_req_in = NULL;
 	fu->bot_req_out = NULL;
+	fu->bot_err_in = NULL;
+	fu->bot_err_out = NULL;
 	fu->cmd.req = NULL;
 	fu->bot_status.req = NULL;
 	fu->cmd.buf = NULL;
